@@ -45,25 +45,37 @@ jobs:
           date = str(rel.get("published_at") or "")[:10]
           assets = rel.get("assets") or []
 
+          inst = next((a for a in assets if re.search(r"wb-cross-workbench-.*-setup-.*\.exe$", a.get("name") or "", re.I)), None)
+          if not inst:
+              inst = next((a for a in assets if (a.get("name") or "").lower().endswith(".exe") and "patch" not in (a.get("name") or "").lower()), None)
+
           full = next((a for a in assets if re.search(r"wb-cross-workbench-.*-full-.*\.zip$", a.get("name") or "", re.I)), None)
           if not full:
               full = next((a for a in assets if (a.get("name") or "").lower().endswith(".zip") and "patch" not in (a.get("name") or "").lower()), None)
-          if not full:
-              raise SystemExit("No full Windows zip asset found in latest release")
+
+          if not inst and not full:
+              raise SystemExit("No Windows installer .exe or full .zip asset found in latest release")
 
           chk = next((a for a in assets if a.get("name") == "checksums-sha256.txt"), None)
-          sha = str(full.get("digest") or "").lower().removeprefix("sha256:")
-          if not re.fullmatch(r"[0-9a-f]{64}", sha) and chk:
+          chk_map = {}
+          if chk:
               try:
                   creq = urllib.request.Request(chk["browser_download_url"], headers={"User-Agent": "wb-download-page-updater"})
                   with urllib.request.urlopen(creq, timeout=20) as cresp:
                       for line in cresp.read().decode("utf-8", errors="ignore").splitlines():
                           parts = line.strip().split()
-                          if len(parts) >= 2 and parts[1].strip() == full["name"]:
-                              sha = parts[0].strip().lower()
-                              break
+                          if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0].strip()):
+                              chk_map[parts[1].strip()] = parts[0].strip().lower()
               except Exception:
                   pass
+
+          def resolve_sha(asset):
+              if not asset:
+                  return ""
+              sha = str(asset.get("digest") or "").lower().removeprefix("sha256:")
+              if re.fullmatch(r"[0-9a-f]{64}", sha):
+                  return sha
+              return chk_map.get(asset.get("name") or "", "")
 
           body = str(rel.get("body") or "")
           m_short = re.search(r"<!--\s*short:\s*([\s\S]*?)\s*-->", body, re.I)
@@ -90,23 +102,29 @@ jobs:
               except Exception:
                   pass
 
-          size_b = int(full.get("size") or 0)
+          inst_size_b = int(inst.get("size") or 0) if inst else 0
+          full_size_b = int(full.get("size") or 0) if full else 0
           out = {
               "version": ver,
               "tag": tag,
               "date": date,
-              "full_name": full["name"],
-              "full_url": full["browser_download_url"],
-              "full_size_bytes": size_b,
-              "full_size_mb": f"{size_b / (1024 * 1024):.1f}",
-              "full_sha256": sha,
+              "installer_name": inst["name"] if inst else "",
+              "installer_url": inst["browser_download_url"] if inst else "",
+              "installer_size_bytes": inst_size_b,
+              "installer_size_mb": f"{inst_size_b / (1024 * 1024):.1f}" if inst_size_b > 0 else "",
+              "installer_sha256": resolve_sha(inst),
+              "full_name": full["name"] if full else "",
+              "full_url": full["browser_download_url"] if full else "",
+              "full_size_bytes": full_size_b,
+              "full_size_mb": f"{full_size_b / (1024 * 1024):.1f}" if full_size_b > 0 else "",
+              "full_sha256": resolve_sha(full),
               "checksums_url": chk["browser_download_url"] if chk else f"https://github.com/{repo}/releases/latest",
               "short_notes": short_notes,
           }
           with open("latest.json", "w", encoding="utf-8", newline="\n") as f:
               json.dump(out, f, ensure_ascii=False, indent=2)
               f.write("\n")
-          print("Generated latest.json for", tag, full["name"], size_b)
+          print("Generated latest.json for", tag, "inst=", out["installer_name"], "full=", out["full_name"])
           PY
 
       - name: Commit and push latest.json if changed
