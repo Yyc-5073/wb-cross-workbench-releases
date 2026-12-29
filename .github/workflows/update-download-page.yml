@@ -1,0 +1,123 @@
+name: Update Download Page Metadata
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-latest-json:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Generate latest.json from latest published Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPO"]
+          token = os.environ["GITHUB_TOKEN"]
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "User-Agent": "wb-download-page-updater",
+          }
+
+          req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest", headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+
+          tag = str(rel.get("tag_name") or "").strip()
+          ver = tag.lstrip("v")
+          date = str(rel.get("published_at") or "")[:10]
+          assets = rel.get("assets") or []
+
+          full = next((a for a in assets if re.search(r"wb-cross-workbench-.*-full-.*\.zip$", a.get("name") or "", re.I)), None)
+          if not full:
+              full = next((a for a in assets if (a.get("name") or "").lower().endswith(".zip") and "patch" not in (a.get("name") or "").lower()), None)
+          if not full:
+              raise SystemExit("No full Windows zip asset found in latest release")
+
+          chk = next((a for a in assets if a.get("name") == "checksums-sha256.txt"), None)
+          sha = str(full.get("digest") or "").lower().removeprefix("sha256:")
+          if not re.fullmatch(r"[0-9a-f]{64}", sha) and chk:
+              try:
+                  creq = urllib.request.Request(chk["browser_download_url"], headers={"User-Agent": "wb-download-page-updater"})
+                  with urllib.request.urlopen(creq, timeout=20) as cresp:
+                      for line in cresp.read().decode("utf-8", errors="ignore").splitlines():
+                          parts = line.strip().split()
+                          if len(parts) >= 2 and parts[1].strip() == full["name"]:
+                              sha = parts[0].strip().lower()
+                              break
+              except Exception:
+                  pass
+
+          body = str(rel.get("body") or "")
+          m_short = re.search(r"<!--\s*short:\s*([\s\S]*?)\s*-->", body, re.I)
+          if m_short:
+              short_notes = " ".join(m_short.group(1).strip().split())[:140]
+          else:
+              short_notes = ""
+              for line in body.splitlines():
+                  s = line.strip()
+                  if not s or s.startswith("#") or s.startswith("|") or s.startswith("```"):
+                      continue
+                  s = re.sub(r"^[-*•]\s*", "", s)
+                  s = s.replace("*", "").replace("`", "").strip()
+                  if len(s) >= 6:
+                      short_notes = s[:140]
+                      break
+
+          # 保留已有同版本手工简短文案（若 Release 正文首行偏长且未标 short）
+          if os.path.isfile("latest.json") and not m_short:
+              try:
+                  old = json.loads(open("latest.json", encoding="utf-8").read())
+                  if old.get("tag") == tag and old.get("short_notes"):
+                      short_notes = old["short_notes"]
+              except Exception:
+                  pass
+
+          size_b = int(full.get("size") or 0)
+          out = {
+              "version": ver,
+              "tag": tag,
+              "date": date,
+              "full_name": full["name"],
+              "full_url": full["browser_download_url"],
+              "full_size_bytes": size_b,
+              "full_size_mb": f"{size_b / (1024 * 1024):.1f}",
+              "full_sha256": sha,
+              "checksums_url": chk["browser_download_url"] if chk else f"https://github.com/{repo}/releases/latest",
+              "short_notes": short_notes,
+          }
+          with open("latest.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(out, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("Generated latest.json for", tag, full["name"], size_b)
+          PY
+
+      - name: Commit and push latest.json if changed
+        run: |
+          if git diff --quiet -- latest.json; then
+            echo "latest.json unchanged, skip commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          git commit -m "chore: refresh latest.json for download page"
+          git pull --rebase origin main
+          git push origin main
